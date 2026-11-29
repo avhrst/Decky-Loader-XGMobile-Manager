@@ -172,14 +172,32 @@ assert_numerics_null() {
   assert_numerics_null
 }
 
+# amd_egpu [cardN] [renderDN]: the AMD XG Mobile (6850M XT: class 0x038000, no boot_vga file) on
+# the bus with its DRM nodes, next to the sandbox's iGPU.
+amd_egpu() {
+  fake_gpu_add "$FAKE_EGPU_PCI_ADDR" 0x1002 none "${1:-card1}" "${2:-renderD129}" "" 0x73df 0x038000
+}
+
+# amd_stats <pci address> <temp mC> <busy %> <vram used B> [power uW]: that GPU's amdgpu sysfs values.
+amd_stats() {
+  local dev
+  dev=$(fake_gpu_pci_dir "$1")
+  mkdir -p "$dev/hwmon/hwmon3"
+  echo "$2" > "$dev/hwmon/hwmon3/temp1_input"
+  echo "$3" > "$dev/gpu_busy_percent"
+  echo "$4" > "$dev/mem_info_vram_used"
+  [ -z "${5:-}" ] || echo "$5" > "$dev/hwmon/hwmon3/power1_average"
+}
+
+amd_egpu_dev() { fake_gpu_pci_dir "$FAKE_EGPU_PCI_ADDR"; }
+
 @test "amd: sysfs values converted, valid JSON" {
   set_lsmod amdgpu
-  local dev="$ROOT/sys/class/drm/card1/device"
-  mkdir -p "$dev/hwmon/hwmon3"
-  echo 54000 > "$dev/hwmon/hwmon3/temp1_input"
-  echo 37 > "$dev/gpu_busy_percent"
-  echo 1073741824 > "$dev/mem_info_vram_used"
-  echo 15000000 > "$dev/hwmon/hwmon3/power1_average"
+  amd_egpu
+  record_egpu_pci
+  local dev
+  dev=$(amd_egpu_dev)
+  amd_stats "$FAKE_EGPU_PCI_ADDR" 54000 37 1073741824 15000000
   echo 17163091968 > "$dev/mem_info_vram_total"
   echo 120000000 > "$dev/hwmon/hwmon3/power1_cap"
 
@@ -191,9 +209,78 @@ assert_numerics_null() {
     'util=37%' 'util_pct=37' 'vendor=amd' 'vram=1024MB' 'vram_mb=1024' 'vram_total_mb=16368')"
 }
 
+# The Ally with an AMD XG Mobile: the eGPU is card0 and the iGPU card1. The panel showed the
+# iGPU's values (it read card1) while Game Mode ran on the XG Mobile.
+@test "amd: eGPU card0, iGPU card1: the eGPU's values, not the iGPU's" {
+  set_lsmod amdgpu
+  gpu_numbering card1 renderD129 card0 renderD128
+  amd_egpu card0 renderD128
+  record_egpu_pci
+  amd_stats "$FAKE_IGPU_PCI_ADDR" 70000 99 536870912
+  amd_stats "$FAKE_EGPU_PCI_ADDR" 52000 12 2147483648
+  run_script get-gpu-stats "$DATA_DIR"
+  assert_success
+  run json_fields
+  assert_line "temp_c=52"
+  assert_line "util_pct=12"
+  assert_line "vram_mb=2048"
+}
+
+@test "amd: eGPU card1, iGPU card0: the eGPU's values" {
+  set_lsmod amdgpu
+  amd_egpu card1 renderD129
+  record_egpu_pci
+  amd_stats "$FAKE_IGPU_PCI_ADDR" 70000 99 536870912
+  amd_stats "$FAKE_EGPU_PCI_ADDR" 52000 12 2147483648
+  run_script get-gpu-stats "$DATA_DIR"
+  run json_fields
+  assert_line "temp_c=52"
+  assert_line "vram_mb=2048"
+}
+
+@test "amd: no recorded address: the display controller that isn't the boot VGA" {
+  set_lsmod amdgpu
+  gpu_numbering card1 renderD129 card0 renderD128
+  amd_egpu card0 renderD128
+  amd_stats "$FAKE_IGPU_PCI_ADDR" 70000 99 536870912
+  amd_stats "$FAKE_EGPU_PCI_ADDR" 52000 12 2147483648
+  run_script get-gpu-stats "$DATA_DIR"
+  run json_fields
+  assert_line "temp_c=52"
+  assert_line "util_pct=12"
+}
+
+@test "amd: no eGPU (ejected): numerics null, never the iGPU's values" {
+  set_lsmod amdgpu
+  gpu_numbering card1 renderD129 card0 renderD128
+  amd_stats "$FAKE_IGPU_PCI_ADDR" 70000 99 536870912
+  run_script get-gpu-stats "$DATA_DIR"
+  assert_success
+  run json_fields
+  assert_success
+  assert_line "vendor=amd"
+  assert_line "temp=0°C"
+  assert_numerics_null
+}
+
+@test "amd: helper missing: still valid JSON, numerics null" {
+  set_lsmod amdgpu
+  amd_egpu
+  record_egpu_pci
+  amd_stats "$FAKE_EGPU_PCI_ADDR" 52000 12 2147483648
+  run_without_helper get-gpu-stats "$DATA_DIR"
+  assert_success
+  run json_fields
+  assert_success
+  assert_line "vendor=amd"
+  assert_numerics_null
+}
+
 @test "amd: unreadable sysfs values are null, string keys still zero" {
   set_lsmod amdgpu
-  mkdir -p "$ROOT/sys/class/drm/card1/device/hwmon/hwmon3"
+  amd_egpu
+  record_egpu_pci
+  mkdir -p "$(amd_egpu_dev)/hwmon/hwmon3"
   run_script get-gpu-stats "$DATA_DIR"
   assert_success
   run json_fields
@@ -205,8 +292,10 @@ assert_numerics_null() {
 
 @test "amd without power1_average: falls back to power1_input" {
   set_lsmod amdgpu
-  mkdir -p "$ROOT/sys/class/drm/card1/device/hwmon/hwmon3"
-  echo 22000000 > "$ROOT/sys/class/drm/card1/device/hwmon/hwmon3/power1_input"
+  amd_egpu
+  record_egpu_pci
+  mkdir -p "$(amd_egpu_dev)/hwmon/hwmon3"
+  echo 22000000 > "$(amd_egpu_dev)/hwmon/hwmon3/power1_input"
   run_script get-gpu-stats "$DATA_DIR"
   run json_fields
   assert_line "power=22W"
@@ -215,8 +304,10 @@ assert_numerics_null() {
 
 @test "amd: power_w keeps one decimal" {
   set_lsmod amdgpu
-  mkdir -p "$ROOT/sys/class/drm/card1/device/hwmon/hwmon3"
-  echo 142750000 > "$ROOT/sys/class/drm/card1/device/hwmon/hwmon3/power1_average"
+  amd_egpu
+  record_egpu_pci
+  mkdir -p "$(amd_egpu_dev)/hwmon/hwmon3"
+  echo 142750000 > "$(amd_egpu_dev)/hwmon/hwmon3/power1_average"
   run_script get-gpu-stats "$DATA_DIR"
   run json_fields
   assert_success
