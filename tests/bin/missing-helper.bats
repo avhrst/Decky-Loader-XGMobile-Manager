@@ -43,6 +43,8 @@ check_missing_helper() {
 
 @test "clean-session-env: helper missing, exit 9" { check_missing_helper clean-session-env xgmtest "$LOG_DIR"; }
 
+@test "remove-gaming-pin: helper missing, exit 9" { check_missing_helper remove-gaming-pin "$LOG_DIR"; }
+
 @test "migrate-logs: helper missing, exit 9" { check_missing_helper migrate-logs "$(dirname "$LOG_DIR")" "$LOG_DIR"; }
 
 # mega-nuke*.sh run without the helper on purpose (see log-folder.bats).

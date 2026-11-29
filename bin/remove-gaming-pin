@@ -1,0 +1,32 @@
+#!/bin/bash
+# Removes the Game Mode GPU pin (the gamescope-session drop-in egpu-enable/egpu-sync write for an
+# AMD XG Mobile on SteamOS) and reloads the primary user's manager if it was there. Run by main.py
+# _uninstall when the plugin is removed; also safe to run by hand for a rollback:
+#   sudo ~/homebrew/plugins/xgmobile-manager/bin/remove-gaming-pin
+# Only that one file, and only if XG Mobile Manager wrote it. It never touches the NVIDIA drivers
+# (that's uninstall.sh) or the eGPU environment. Takes an optional log dir; always exits 0 once the
+# helper is loaded.
+# shellcheck disable=SC2034  # the test convention; xgm-common.sh reads XGM_ROOT itself
+ROOT="${XGM_ROOT:-}"
+# shellcheck source=bin/xgm-common.sh
+. "$(dirname "$(readlink -f "$0")")/xgm-common.sh" || { echo "ERROR: xgm-common.sh is missing. Reinstall XG Mobile Manager."; exit 9; }
+LOG_DIR="${1:-$(xgm_log_dir)}"
+
+remove_pin() {
+  local pin
+  echo "--- Remove Gaming Mode GPU pin at $(date) ---"
+  pin=$(xgm_vk_pin_path)
+  if [ -e "$pin" ]; then
+    xgm_vk_unpin "$(xgm_primary_user)"
+  else
+    echo "No Gaming Mode GPU pin to remove ($pin)."
+  fi
+}
+
+# Logged, and shown on the terminal when run by hand.
+if mkdir -p "$LOG_DIR" 2>/dev/null && : > "$LOG_DIR/remove_gaming_pin.log" 2>/dev/null; then
+  remove_pin 2>&1 | tee "$LOG_DIR/remove_gaming_pin.log"
+else
+  remove_pin 2>&1
+fi
+exit 0

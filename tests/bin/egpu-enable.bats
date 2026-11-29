@@ -346,7 +346,7 @@ check_dm_fallback() {
   [[ "$LOG" == *"WARNING: unrecognized display manager 'bogus.target', using sddm.service"* ]]
 }
 
-@test "happy path steamos/amd: only WLR_DRM_DEVICES is set" {
+@test "happy path steamos/amd: only WLR_DRM_DEVICES is set, Game Mode pinned by drop-in" {
   egpu_appears amd
   local before
   before="$(cat "$ROOT/etc/environment")"
@@ -363,6 +363,8 @@ check_dm_fallback() {
   assert [ ! -e "$ROOT/home/xgmtest/.config/plasma-workspace/env/xgmobile-nvidia-kwin.sh" ]
   assert_called_before "systemctl stop sddm.service" "systemctl start sddm.service"
   assert_equal "$(readlink "$LOG_DIR/enable_latest.log")" "$LOG_DIR/enable_amd.log"
+  # MESA_VK_DEVICE_SELECT goes only into the gamescope-session drop-in (gaming-pin.bats).
+  grep -qx 'Environment="MESA_VK_DEVICE_SELECT=1002:73df!"' "$ROOT/etc/systemd/user/gamescope-session.service.d/90-xgmobile-manager-vulkan.conf"
 }
 
 @test "bazzite + nvidia: modprobe sequence runs, /etc/environment untouched" {

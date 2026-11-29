@@ -117,6 +117,8 @@ symmetry_amd() {
   enable_then_eject amd
 
   cmp "$BATS_TEST_TMPDIR/environment.before" "$ROOT/etc/environment"
+  # The Game Mode GPU pin (SteamOS only) is gone with the eGPU.
+  assert [ ! -e "$ROOT/etc/systemd/user/gamescope-session.service.d" ]
   assert_env_symmetry
   assert_called "systemctl unset-environment WLR_DRM_DEVICES"
   assert_full_unset

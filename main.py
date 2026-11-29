@@ -23,6 +23,7 @@ LOG_DIR = os.path.join(DECKY_LOG_DIR, "activity")
 # Where older versions logged (and what their desktop shortcuts pass); bin/migrate-logs moves it.
 LEGACY_LOGS_ROOT = os.path.join(HOMEBREW_DIR, "logs")
 MIGRATE_LOGS_TIMEOUT = 30  # seconds
+REMOVE_GAMING_PIN_TIMEOUT = 15  # seconds; the user manager reload is capped at 2 s
 DATA_DIR = os.path.join(HOMEBREW_DIR, "data", "xgmobile-manager")
 ENABLE_LOG = os.path.join(LOG_DIR, "enable_latest.log")
 ENABLEDESKTOP_LOG = os.path.join(LOG_DIR, "desktop_enable_request.log")
@@ -167,6 +168,8 @@ SCRIPT_ERROR_CATALOG = {
         "The XG Mobile was switched on but no new GPU showed up in /dev/dri in time. Eject, unlock and re-lock the cable, then try again. If it keeps happening, share the Enable Log on GitHub."),
     6: ("No NVIDIA GPU found on the PCIe bus.",
         "Enable stopped because no NVIDIA device was detected. If your XG Mobile is AMD, turn off NVIDIA Mode. Otherwise re-lock the cable and retry."),
+    8: ("Game Mode couldn't be switched to the AMD XG Mobile.",
+        "The XG Mobile is on, but the plugin couldn't read its GPU IDs or write the Game Mode GPU setting, so Game Mode may stay on the built-in screen. Eject, re-lock the cable and try again. If it keeps happening, share the Enable Log on GitHub."),
     9: _MISSING_HELPER,
   },
   "egpu-eject": {
@@ -1275,12 +1278,47 @@ class Plugin:
     log("XGMobile-Manager Backend Initialized.")
 
   # Function called first during the unload process, utilize this to handle your plugin being removed
+  # Also runs on every plugin reload and Decky restart, while the XG Mobile may be enabled: nothing
+  # the eGPU needs (the Game Mode GPU pin included) is removed here.
   async def _unload(self):
     decky.logger.info("Unloading Plugin.")
 
   # Function called when the plugin is uninstalled
   async def _uninstall(self):
     decky.logger.info("Uninstalling Plugin.")
+    await self._remove_gaming_pin()
+
+  async def _remove_gaming_pin(self):
+    """
+    Runs bin/remove-gaming-pin, which removes the Game Mode GPU pin (the gamescope-session drop-in
+    an AMD XG Mobile gets on SteamOS) if the plugin wrote it. Never the NVIDIA uninstaller. A
+    failure or a hang only goes to the Python Critical Error Log: uninstalling must go on.
+    """
+    script_path = os.path.join(self.get_plugin_dir(), "bin", "remove-gaming-pin")
+    if not os.path.exists(script_path):
+      _log_python_error(f"remove-gaming-pin is missing ({script_path}); the Game Mode GPU pin wasn't checked.")
+      return
+    try:
+      process = await asyncio.create_subprocess_exec(
+        'bash', script_path, LOG_DIR,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+        env=_script_env()
+      )
+      try:
+        await asyncio.wait_for(process.wait(), REMOVE_GAMING_PIN_TIMEOUT)
+      except asyncio.TimeoutError:
+        try:
+          process.kill()
+        except ProcessLookupError:
+          pass
+        await process.wait()
+        _log_python_error(f"remove-gaming-pin didn't finish within {REMOVE_GAMING_PIN_TIMEOUT}s and was stopped.")
+        return
+      if process.returncode != 0:
+        _log_python_error(f"remove-gaming-pin failed (exit code {process.returncode}). See {os.path.join(LOG_DIR, 'remove_gaming_pin.log')}.")
+    except Exception as e:
+      _log_python_error(f"remove-gaming-pin couldn't run: {e}")
 
   # Migrations that should be performed before entering `_main()`.
   async def _migration(self):

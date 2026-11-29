@@ -309,6 +309,16 @@ On SteamOS, "Return to Gaming Mode" also goes back, but only once: it doesn't cl
 ### Game Mode on the Ally's screen although the XG Mobile is enabled
 If you boot with the XG Mobile enabled and Game Mode still comes up on the Ally's own screen, open the plugin, press **Eject**, then **Enable**. `boot_sync.log` (see [Where the logs are](#where-the-logs-are)) says what happened at boot; please attach it to an issue.
 
+### AMD XG Mobile on SteamOS: the Game Mode GPU pin
+Both GPUs of an Ally with an AMD XG Mobile are AMD, and Game Mode (gamescope) used to stay on the internal one. On SteamOS, Enable now writes a drop-in for the user unit `gamescope-session.service` with `MESA_VK_DEVICE_SELECT=<vendor:device>!`, read from the XG Mobile's own PCI device (the `!` makes Mesa expose only that GPU). It applies to Game Mode only; Desktop Mode is unchanged. Eject removes it once the XG Mobile has dropped off the bus; a cancelled eject keeps it. At boot, `egpu-sync` rewrites it if the XG Mobile is active and removes it if it isn't (powered off without Eject), and uninstalling the plugin removes it too. Only this one file is managed; other drop-ins are left alone.
+
+```bash
+cat /etc/systemd/user/gamescope-session.service.d/90-xgmobile-manager-vulkan.conf
+systemctl --user show gamescope-session.service -p Environment -p DropInPaths
+```
+
+To remove it by hand: `sudo ~/homebrew/plugins/xgmobile-manager/bin/remove-gaming-pin`.
+
 ### Black screen in Game Mode after an eject
 On builds before v0.3.0, an eject after booting with the XG Mobile active could leave Game Mode on a black screen. Over SSH (or a TTY), logged in as the handheld's user, run `sudo systemctl stop user@$(id -u).service`, or reboot.
 

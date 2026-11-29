@@ -193,7 +193,7 @@ cold_boot_symmetry() {
   refute_called "steamos-readonly"
 }
 
-@test "active + amd eGPU (not 0x10de): skipped cleanly, environment untouched" {
+@test "active + amd eGPU (not 0x10de): environment untouched, only the Game Mode GPU pin written" {
   egpu_present amd
   echo "WLR_DRM_DEVICES=/dev/dri/card1:/dev/dri/card0" >> "$ROOT/etc/environment"
   local before
@@ -203,6 +203,21 @@ cold_boot_symmetry() {
   [[ "$LOG" == *"Skipped cleanly"* ]]
   assert_equal "$(cat "$ROOT/etc/environment")" "$before"
   refute_called "steamos-readonly"
+  # The pin (gaming-pin.bats has the details) is the only change; no environment is set or unset.
+  grep -qx 'Environment="MESA_VK_DEVICE_SELECT=1002:73df!"' "$ROOT/etc/systemd/user/gamescope-session.service.d/90-xgmobile-manager-vulkan.conf"
+  refute_called "systemctl set-environment"
+  refute_called "systemctl unset-environment"
+  refute_called "systemctl --user set-environment"
+  refute_called "systemctl --user unset-environment"
+}
+
+@test "active + amd eGPU on cachyos: skipped cleanly, systemctl never called" {
+  set_os cachyos
+  no_steamos_readonly
+  egpu_present amd
+  run_sync
+  assert_success
+  [[ "$LOG" == *"Skipped cleanly"* ]]
   refute_called "systemctl"
 }
 

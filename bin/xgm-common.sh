@@ -541,3 +541,190 @@ xgm_fb_nodes() {
     fi
   done
 }
+
+# --- Gaming Mode GPU pin (SteamOS, AMD XG Mobile) ---
+# On the Ally both GPUs are AMD, and gamescope picks the first Vulkan device: the session stays on
+# the internal screen. A drop-in for the user unit gamescope-session.service sets
+# MESA_VK_DEVICE_SELECT=<vendor:device>! (the "!" makes Mesa expose only that GPU) for Game Mode
+# only; Desktop Mode doesn't read it. It lives in /etc/systemd/user so it applies whichever user
+# logs in and needs no file in a home dir. Only the file with this name and marker is ever written
+# or removed: other drop-ins (Valve's, the user's) are left alone.
+XGM_VK_PIN_MARKER="# Managed by XG Mobile Manager: Gaming Mode GPU pin"
+XGM_VK_PIN_CHANGED=0
+
+xgm_vk_pin_path() { echo "$ROOT/etc/systemd/user/gamescope-session.service.d/90-xgmobile-manager-vulkan.conf"; }
+
+# xgm_vk_pin_is_ours <file>: succeeds if XG Mobile Manager wrote that file (it has the marker).
+xgm_vk_pin_is_ours() { grep -qxF "$XGM_VK_PIN_MARKER" "$1" 2>/dev/null; }
+
+# xgm_pci_vk_id <pci dir>: the device's Vulkan selector, "<vendor>:<device>" in lowercase hex
+# without 0x (1002:73df), from its sysfs vendor and device files. Fails if either is missing or
+# isn't a 16-bit hex ID.
+xgm_pci_vk_id() {
+  local vendor device
+  vendor=$(tr '[:upper:]' '[:lower:]' < "$1/vendor" 2>/dev/null) || return 1
+  device=$(tr '[:upper:]' '[:lower:]' < "$1/device" 2>/dev/null) || return 1
+  [[ "$vendor" =~ ^0x[0-9a-f]{4}$ && "$device" =~ ^0x[0-9a-f]{4}$ ]] || return 1
+  echo "${vendor#0x}:${device#0x}"
+}
+
+# xgm_amd_egpu_check <pci dir>: succeeds, with XGM_EGPU_VK_ID set to its selector, if that device
+# is an AMD external GPU: present, a display controller (class 0x03....: VGA or, like the XG
+# Mobile 6850M XT, 0x038000), not the boot VGA device (the internal GPU), vendor 0x1002, with
+# well-formed IDs. Otherwise fails with XGM_EGPU_VK_REASON set. Both GPUs on an Ally are AMD, so the
+# vendor alone never identifies the eGPU.
+xgm_amd_egpu_check() {
+  local pci="$1" name class id
+  XGM_EGPU_VK_ID="" XGM_EGPU_VK_REASON=""
+  name=$(basename "${pci:-none}")
+  if [ -z "$pci" ] || [ ! -d "$pci" ]; then
+    XGM_EGPU_VK_REASON="no eGPU PCI device${pci:+ ($pci is gone)}"
+    return 1
+  fi
+  class=$(cat "$pci/class" 2>/dev/null)
+  if [[ "$class" != 0x03* ]]; then
+    XGM_EGPU_VK_REASON="$name isn't a display controller (class ${class:-unreadable})"
+    return 1
+  fi
+  if [ "$(cat "$pci/boot_vga" 2>/dev/null)" = "1" ]; then
+    XGM_EGPU_VK_REASON="$name is the boot VGA device (the internal GPU)"
+    return 1
+  fi
+  if ! id=$(xgm_pci_vk_id "$pci"); then
+    XGM_EGPU_VK_REASON="$name has missing or malformed vendor/device IDs"
+    return 1
+  fi
+  if [ "${id%%:*}" != "1002" ]; then
+    XGM_EGPU_VK_REASON="$name isn't an AMD GPU (vendor ${id%%:*})"
+    return 1
+  fi
+  XGM_EGPU_VK_ID="$id"
+}
+
+# xgm_vk_pin_remove: removes the pin (and any half-written temp file) if XG Mobile Manager wrote
+# it; a file without the marker is left in place. Sets XGM_VK_PIN_CHANGED=1 if something went.
+# Always returns 0.
+xgm_vk_pin_remove() {
+  local file
+  file=$(xgm_vk_pin_path)
+  rm -f "$file".tmp.* 2>/dev/null
+  [ -e "$file" ] || return 0
+  if ! xgm_vk_pin_is_ours "$file"; then
+    echo "WARNING: $file wasn't written by XG Mobile Manager; leaving it in place."
+    return 0
+  fi
+  if rm -f "$file" 2>/dev/null && [ ! -e "$file" ]; then
+    echo "Gaming Mode GPU pin removed ($file)."
+    XGM_VK_PIN_CHANGED=1
+  else
+    echo "WARNING: couldn't remove the Gaming Mode GPU pin ($file)."
+  fi
+  # The drop-in dir goes too, but only if nothing else is in it.
+  rmdir "$(dirname "$file")" 2>/dev/null
+  return 0
+}
+
+# xgm_vk_pin_write <vendor:device> [pci address]: writes the pin, or leaves it if it already says
+# the same (XGM_VK_PIN_CHANGED=1 only when the file changed). Written to a temp file and renamed,
+# so a reader never sees half a file. On any failure the pin is removed instead, so Game Mode
+# never starts pinned to a stale GPU, and it returns 1.
+xgm_vk_pin_write() {
+  local id="$1" addr="${2:-unknown}" file dir tmp content
+  file=$(xgm_vk_pin_path)
+  dir=$(dirname "$file")
+  if ! [[ "$id" =~ ^[0-9a-f]{4}:[0-9a-f]{4}$ ]]; then
+    echo "WARNING: not pinning Gaming Mode to a malformed GPU ID '$id'."
+    xgm_vk_pin_remove
+    return 1
+  fi
+  if [ -e "$file" ] && ! xgm_vk_pin_is_ours "$file"; then
+    echo "WARNING: $file exists but wasn't written by XG Mobile Manager; not replacing it."
+    return 1
+  fi
+  content=$(printf '%s\n' "$XGM_VK_PIN_MARKER" \
+    "# Pins Game Mode (gamescope-session) to the XG Mobile ($addr). Removed by Eject, by the boot" \
+    "# safety net when the XG Mobile isn't active, and when the plugin is uninstalled." \
+    "[Service]" \
+    "Environment=\"MESA_VK_DEVICE_SELECT=$id!\"")
+  if [ "$(cat "$file" 2>/dev/null)" = "$content" ]; then
+    echo "Gaming Mode GPU pin already set: MESA_VK_DEVICE_SELECT=$id! ($file)"
+    return 0
+  fi
+  tmp="$file.tmp.$$"
+  if mkdir -p "$dir" 2>/dev/null && { printf '%s\n' "$content" > "$tmp"; } 2>/dev/null \
+    && chmod 644 "$tmp" 2>/dev/null && mv -f "$tmp" "$file" 2>/dev/null; then
+    echo "Gaming Mode GPU pin set: MESA_VK_DEVICE_SELECT=$id! ($file)"
+    XGM_VK_PIN_CHANGED=1
+    return 0
+  fi
+  rm -f "$tmp" 2>/dev/null
+  echo "WARNING: couldn't write the Gaming Mode GPU pin ($file)."
+  xgm_vk_pin_remove
+  return 1
+}
+
+# xgm_vk_pin_reload <user>: reloads that user's systemd manager, so a running one reads the
+# changed drop-in before gamescope-session starts again. A manager that isn't running reads it
+# when it starts (at boot, before any login); that's logged, not an error. Always returns 0.
+xgm_vk_pin_reload() {
+  local user="$1" uid
+  uid=$(id -u "$user" 2>/dev/null)
+  if [ -n "$uid" ] && [ "$(systemctl show -p ActiveState --value "user@$uid.service" 2>/dev/null)" = "active" ] \
+    && [ -S "$ROOT/run/user/$uid/bus" ]; then
+    _xgm_check_setpriv
+    if _xgm_user_systemctl "$user" "$uid" daemon-reload; then
+      echo "Reloaded the user manager for $user."
+    else
+      echo "WARNING: couldn't reload the user manager for $user; it reads the change when it starts again."
+    fi
+  else
+    echo "The user manager for ${user:-the primary user} isn't running; it reads the change when it starts."
+  fi
+  return 0
+}
+
+# xgm_vk_unpin <user>: removes the pin, and reloads the user manager if it was there.
+xgm_vk_unpin() {
+  XGM_VK_PIN_CHANGED=0
+  xgm_vk_pin_remove
+  [ "$XGM_VK_PIN_CHANGED" -eq 1 ] && xgm_vk_pin_reload "$1"
+  return 0
+}
+
+# xgm_vk_pin_sync <pci dir> <user>: pins Game Mode to that device if it's an AMD eGPU
+# (xgm_amd_egpu_check), else removes the pin with the reason logged, so Game Mode starts on the
+# default GPU instead of a missing one. Reloads the user manager if the file changed. Returns 0 if
+# Game Mode is pinned to the device, 1 if it isn't.
+xgm_vk_pin_sync() {
+  local pci="$1" user="$2" rc=0
+  XGM_VK_PIN_CHANGED=0
+  if xgm_amd_egpu_check "$pci"; then
+    xgm_vk_pin_write "$XGM_EGPU_VK_ID" "$(basename "$pci")" || rc=1
+  else
+    echo "Gaming Mode GPU pin not applied: $XGM_EGPU_VK_REASON."
+    xgm_vk_pin_remove
+    rc=1
+  fi
+  [ "$XGM_VK_PIN_CHANGED" -eq 1 ] && xgm_vk_pin_reload "$user"
+  return "$rc"
+}
+
+# xgm_vk_pin_prune <user> <data dir>: keeps the pin only if the GPU it names is an AMD eGPU on the
+# bus right now (xgm_egpu_pci_paths); otherwise removes it. Never writes a new one: for failure
+# paths, which must not leave Game Mode pinned to a GPU that isn't there.
+xgm_vk_pin_prune() {
+  local user="$1" file id pci
+  file=$(xgm_vk_pin_path)
+  [ -e "$file" ] && xgm_vk_pin_is_ours "$file" || return 0
+  id=$(sed -n 's/^Environment="MESA_VK_DEVICE_SELECT=\([0-9a-f]\{4\}:[0-9a-f]\{4\}\)!"$/\1/p' "$file" | head -n 1)
+  if [ -n "$id" ]; then
+    for pci in $(xgm_egpu_pci_paths "$2"); do
+      if xgm_amd_egpu_check "$pci" && [ "$XGM_EGPU_VK_ID" = "$id" ]; then
+        echo "Gaming Mode GPU pin kept: $id is still on the bus ($(basename "$pci"))."
+        return 0
+      fi
+    done
+  fi
+  echo "The Gaming Mode GPU pin names a GPU that isn't active (${id:-unreadable}); removing it."
+  xgm_vk_unpin "$user"
+}

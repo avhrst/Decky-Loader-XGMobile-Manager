@@ -15,14 +15,17 @@ fake_gpu_pci_dir() {
   esac
 }
 
-# fake_gpu_add <pci address> <vendor> <boot_vga> <cardN> <renderDN> [fbN]
+# fake_gpu_add <pci address> <vendor> <boot_vga> <cardN> <renderDN> [fbN] [device] [class]
+# device defaults to 0x15bf (the Ally's Z1 Extreme), class to 0x030000. boot_vga "none" leaves
+# the file out, as the kernel does for a GPU that isn't VGA-class (the XG Mobile 6850M XT, 0x038000).
 fake_gpu_add() {
   local pci node
   pci=$(fake_gpu_pci_dir "$1")
   mkdir -p "$pci/drm/$4" "$pci/drm/$5" "$ROOT/sys/bus/pci/devices" "$ROOT/dev/dri"
   echo "$2" > "$pci/vendor"
-  echo "0x030000" > "$pci/class"
-  echo "$3" > "$pci/boot_vga"
+  echo "${7:-0x15bf}" > "$pci/device"
+  echo "${8:-0x030000}" > "$pci/class"
+  [ "$3" = "none" ] || echo "$3" > "$pci/boot_vga"
   if [ -n "${6:-}" ]; then
     mkdir -p "$ROOT/sys/class/graphics/$6"
     ln -sfn "$pci" "$ROOT/sys/class/graphics/$6/device"

@@ -5,6 +5,7 @@
 #   XG Mobile not active: undo everything egpu-enable injected, so a boot without the XG Mobile
 #     (powered off while enabled, never ejected) doesn't come up on a missing GPU.
 #   XG Mobile active with an NVIDIA eGPU: refresh the DRM node variables for this boot.
+#   SteamOS: Game Mode is pinned to an active AMD eGPU (xgm_vk_pin_sync) and unpinned otherwise.
 ROOT="${XGM_ROOT:-}"
 # shellcheck source=bin/xgm-common.sh
 . "$(dirname "$(readlink -f "$0")")/xgm-common.sh" || { echo "ERROR: xgm-common.sh is missing. Reinstall XG Mobile Manager."; exit 9; }
@@ -49,12 +50,27 @@ fi
 if [ -n "$REASON" ]; then
   echo "XG Mobile not active: $REASON."
   xgm_sanitize_environment "$PRIMARY_USER"
+  # Game Mode must not start pinned to a GPU that isn't there.
+  xgm_vk_unpin "$PRIMARY_USER"
   echo "Boot safety net: XG Mobile not active, cleaned eGPU environment"
   exit 0
 fi
 
+EGPU_VENDOR=$(cat "$EGPU_PCI/vendor" 2>/dev/null)
+
+# Game Mode GPU pin (SteamOS): rewritten for the AMD eGPU on every boot with it active (the file
+# is on disk before any user manager starts; none needs to be running). Any other eGPU, or one
+# that can't be identified reliably, gets no pin: Game Mode starts on the default GPU.
+if [ "$OS_TYPE" = "steamos" ]; then
+  if [ "$EGPU_VENDOR" = "0x10de" ]; then
+    xgm_vk_unpin "$PRIMARY_USER"
+  elif ! xgm_vk_pin_sync "$EGPU_PCI" "$PRIMARY_USER"; then
+    echo "WARNING: Gaming Mode isn't pinned to the XG Mobile for this boot; it starts on the default GPU."
+  fi
+fi
+
 # Graceful exit for AMD users
-if [ "$(cat "$EGPU_PCI/vendor" 2>/dev/null)" != "0x10de" ]; then
+if [ "$EGPU_VENDOR" != "0x10de" ]; then
   echo "No NVIDIA eGPU detected. Native amdgpu drivers do not require DRM environment sync."
   echo "Sync complete (Skipped cleanly)."
   exit 0

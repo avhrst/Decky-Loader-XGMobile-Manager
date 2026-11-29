@@ -66,6 +66,14 @@ if [ "$VENDOR" == "nvidia" ]; then
   fi
 fi
 
+# The first eGPU PCI device still on the bus, or nothing.
+first_present_egpu() {
+  local pci
+  for pci in "${EGPU_PCI[@]}"; do
+    [ -e "$pci" ] && { echo "$pci"; return 0; }
+  done
+}
+
 # The eGPU device nodes that exist right now.
 gpu_nodes() {
   local node
@@ -272,6 +280,10 @@ if [ "$RELEASE" -eq 1 ]; then
       systemctl start supergfxd.service 2>/dev/null || true
     fi
     restart_holder_units
+    # The XG Mobile stays on: Game Mode stays pinned to it (or is pinned again).
+    if [ "$OS_TYPE" = "steamos" ] && [ "$VENDOR" = "amd" ]; then
+      xgm_vk_pin_sync "$(first_present_egpu)" "$PRIMARY_USER" || true
+    fi
     date +%s > "$CANCEL_MARKER"
     echo "Starting $DM_SERVICE..."
     systemctl start "$DM_SERVICE"
@@ -363,6 +375,19 @@ done
 
 if [ "$SUCCESS" -eq 0 ]; then
   echo "WARNING: Hardware did not seem to drop from the PCIe bus. Proceeding anyway to restore UI."
+fi
+
+# Game Mode GPU pin (SteamOS): removed once the eGPU is gone, before the handheld UI starts. An AMD
+# eGPU that's still on the bus keeps it, so Game Mode doesn't fall back to the iGPU while the
+# XG Mobile is still running.
+if [ "$OS_TYPE" = "steamos" ]; then
+  STILL_THERE=$(first_present_egpu)
+  if [ "$VENDOR" = "amd" ] && [ "$SUCCESS" -eq 0 ] && [ -n "$STILL_THERE" ]; then
+    echo "The eGPU is still on the PCIe bus; keeping Gaming Mode pinned to it."
+    xgm_vk_pin_sync "$STILL_THERE" "$PRIMARY_USER" || true
+  else
+    xgm_vk_unpin "$PRIMARY_USER"
+  fi
 fi
 
 restart_holder_units

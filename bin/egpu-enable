@@ -22,8 +22,15 @@ echo "Display manager: $DM_SERVICE"
 # If the script exits while the display manager is stopped, start it again so the screen
 # doesn't stay black. Keeps the original exit code.
 DM_STOPPED=0
+# SteamOS + AMD: Game Mode is pinned to the XG Mobile (xgm_vk_pin_*). A failed enable keeps a pin
+# only if the GPU it names is still on the bus, and never writes one.
+VK_PIN=0
+[ "$OS_TYPE" = "steamos" ] && [ "$VENDOR" = "amd" ] && VK_PIN=1
 restore_dm() {
   local rc=$?
+  if [ "$rc" -ne 0 ] && [ "$VK_PIN" -eq 1 ]; then
+    xgm_vk_pin_prune "$PRIMARY_USER" "$DATA_DIR"
+  fi
   if [ "$DM_STOPPED" -eq 1 ]; then
     echo "Restoring $DM_SERVICE after early exit or interruption..."
     systemctl start "$DM_SERVICE"
@@ -153,6 +160,20 @@ start_nvidia_services() {
 EXISTING_CARDS=$(ls $ROOT/dev/dri/card* 2>/dev/null)
 IGPU_CARD=$(echo "$EXISTING_CARDS" | head -n 1)
 ENABLE_PATH="$ROOT/sys/devices/platform/asus-nb-wmi/egpu_enable"
+# AMD, Enable pressed again while the XG Mobile is already on: its card is among the existing
+# ones, so no new card will appear. Found here by PCI device (the recorded address, else the
+# non-boot-VGA display controller), only when egpu_enable already reads 1.
+ACTIVE_AMD_CARD=""
+if [ "$VENDOR" = "amd" ] && [ "$(cat $ENABLE_PATH 2>/dev/null)" = "1" ]; then
+  for pci in $(xgm_egpu_pci_paths "$DATA_DIR"); do
+    xgm_amd_egpu_check "$pci" || continue
+    card=$(xgm_drm_nodes "$pci" card | head -n 1)
+    if [ -n "$card" ] && echo "$EXISTING_CARDS" | grep -qxF -- "$ROOT/dev/dri/$card"; then
+      ACTIVE_AMD_CARD="$ROOT/dev/dri/$card"
+      break
+    fi
+  done
+fi
 if [ "$(cat $ENABLE_PATH)" -eq 0 ]; then
   xgm_write_egpu_enable 1 "$ENABLE_PATH"
 fi
@@ -184,6 +205,19 @@ while [ -z "$EGPU_CARD" ] && [ $COUNT -lt 15 ]; do
     fi
   done
   [ -n "$EGPU_CARD" ] && break
+  if [ -n "$ACTIVE_AMD_CARD" ] && [ -e "$ACTIVE_AMD_CARD" ]; then
+    EGPU_CARD="$ACTIVE_AMD_CARD"
+    # The iGPU is the other card: the boot VGA one, else the first that isn't the eGPU.
+    IGPU_CARD=""
+    for card in $EXISTING_CARDS; do
+      [ "$card" = "$EGPU_CARD" ] && continue
+      if [ -z "$IGPU_CARD" ] || [ "$(cat "$ROOT/sys/class/drm/$(basename "$card")/device/boot_vga" 2>/dev/null)" = "1" ]; then
+        IGPU_CARD="$card"
+      fi
+    done
+    echo "XG Mobile already active: using its existing card $EGPU_CARD (iGPU: ${IGPU_CARD:-none})."
+    break
+  fi
   sleep 1
   ((COUNT++))
 done
@@ -359,6 +393,15 @@ EOF"
     export DECK_BUS="XDG_RUNTIME_DIR=/run/user/$USER_UID"
     sudo -u $PRIMARY_USER $DECK_BUS systemctl --user set-environment WLR_DRM_DEVICES=$EGPU_CARD:$IGPU_CARD
 
+    # SteamOS: pin Game Mode to this eGPU (the device behind the card just found, never a fixed
+    # ID), before the display manager starts the new session.
+    if [ "$VK_PIN" -eq 1 ]; then
+      echo "Pinning Gaming Mode to the XG Mobile..."
+      if ! xgm_vk_pin_sync "$(readlink -f "$ROOT/sys/class/drm/$(basename "$EGPU_CARD")/device")" "$PRIMARY_USER"; then
+        echo "WARNING: Gaming Mode isn't pinned to the XG Mobile and may stay on the built-in screen."
+        VK_PIN_FAILED=1
+      fi
+    fi
   fi
 fi
 echo "Refreshing DRM session..."
@@ -391,3 +434,7 @@ fi
 
 echo "--- Enable Finished at $(date): Time for God Mode ---"
 sudo ln -sf "$LOG_DIR/enable_${VENDOR}.log" "$LOG_DIR/enable_latest.log"
+# The session is back either way; report that Game Mode couldn't be pinned.
+if [ "${VK_PIN_FAILED:-0}" -eq 1 ]; then
+  exit 8
+fi

@@ -24,10 +24,13 @@ enabled=$(cat "$ROOT/sys/devices/platform/asus-nb-wmi/egpu_enable" 2>/dev/null)
 appears=$(cat "$SHIM_STATE/egpu_appears" 2>/dev/null)
 drops=$(cat "$SHIM_STATE/egpu_drops" 2>/dev/null)
 read -r card render fb < "$SHIM_STATE/egpu_nodes" 2>/dev/null || { card=card1; render=renderD129; fb=fb1; }
+# The eGPU's PCI IDs and class (egpu_ids): the RX 6850M XT (0x73df) / RTX 4090 Laptop (0x2717) by default.
+device="" class="" boot_vga=""
+[ -f "$SHIM_STATE/egpu_ids" ] && read -r device class boot_vga < "$SHIM_STATE/egpu_ids"
 if [ "$enabled" = "1" ] && [ ! -e "$PCI" ]; then
   case "$appears" in
     nvidia)
-      fake_gpu_add "$FAKE_EGPU_PCI_ADDR" 0x10de 0 "$card" "$render" "$fb"
+      fake_gpu_add "$FAKE_EGPU_PCI_ADDR" 0x10de "${boot_vga:-0}" "$card" "$render" "$fb" "${device:-0x2717}" "${class:-0x030000}"
       touch "$ROOT/dev/nvidiactl" "$ROOT/dev/nvidia0" "$ROOT/dev/nvidia-modeset"
       mkdir -p "$ROOT/sys/module/nvidia" "$ROOT/sys/module/nvidia_modeset" \
         "$ROOT/sys/module/nvidia_drm/parameters" "$ROOT/sys/module/nvidia_drm/holders"
@@ -36,7 +39,7 @@ if [ "$enabled" = "1" ] && [ ! -e "$PCI" ]; then
       echo 50 > "$ROOT/sys/module/nvidia_drm/refcnt"
       ;;
     amd)
-      fake_gpu_add "$FAKE_EGPU_PCI_ADDR" 0x1002 0 "$card" "$render" "$fb"
+      fake_gpu_add "$FAKE_EGPU_PCI_ADDR" 0x1002 "${boot_vga:-0}" "$card" "$render" "$fb" "${device:-0x73df}" "${class:-0x030000}"
       ;;
   esac
 elif [ "$enabled" = "1" ] && [ -e "$PCI" ] && [ ! -e "$PCI/drm" ] && [ -e "$SHIM_STATE/egpu_card_at" ] \

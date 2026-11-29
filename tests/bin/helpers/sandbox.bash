@@ -21,7 +21,7 @@ source "$XGM_REPO/tests/bin/helpers/fake_gpu.bash"
 source "$XGM_REPO/tests/bin/helpers/timeline.bash"
 
 # Real tools the scripts (and the shims) are allowed to use.
-SANDBOX_TOOLS=(bash env cat grep sed awk ls mkdir mv rm ln chmod cp head tail wc xargs cut tr echo date readlink dirname basename touch sort true false printf tee install)
+SANDBOX_TOOLS=(bash env cat grep sed awk ls mkdir mv rm ln chmod cp head tail wc xargs cut tr echo date readlink dirname basename touch sort true false printf tee install rmdir)
 
 refuse_root() {
   if [ "$EUID" -eq 0 ]; then
@@ -201,6 +201,11 @@ gpu_numbering() {
   fake_gpu_add "$FAKE_IGPU_PCI_ADDR" 0x1002 1 "$1" "$2" "${5:-fb0}"
   echo "$3 $4 ${6:-fb1}" > "$SHIM_STATE/egpu_nodes"
 }
+
+# egpu_ids <device> [class] [boot_vga]: the eGPU's PCI device ID, class and boot_vga when it
+# appears (defaults: 0x73df for AMD, 0x2717 for NVIDIA; 0x030000; 0). boot_vga "none" leaves the
+# file out, as on the real XG Mobile 6850M XT (class 0x038000). Call before egpu_appears/egpu_present.
+egpu_ids() { echo "$1 ${2:-0x030000} ${3:-0}" > "$SHIM_STATE/egpu_ids"; }
 
 # record_egpu_pci [address]: the eGPU PCI address egpu-enable records (default: the fake eGPU's).
 record_egpu_pci() { echo "${1:-$FAKE_EGPU_PCI_ADDR}" > "$DATA_DIR/egpu_pci_address"; }
