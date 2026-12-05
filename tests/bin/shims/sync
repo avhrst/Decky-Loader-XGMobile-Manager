@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Test shim: logs the call; writes nothing to disk.
+printf '%s\n' "$(basename "$0") $*" >> "$SHIM_LOG"
+exit 0

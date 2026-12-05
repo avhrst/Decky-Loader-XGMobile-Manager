@@ -683,3 +683,78 @@ write_probe() {
   assert_success
   [[ "$LOG" != *"asus-nb-wmi reported an error"* && "$LOG" != *"write error"* ]]
 }
+
+# ---------------------------------------------------------------- sleep/wake diagnostics (AMD)
+
+WAKE_UNITS=(xgmobile-sleep-log.service xgmobile-wake-log.service)
+
+# Each unit is the template with the plugin's own bin/egpu-wake-log filled in, and enabled.
+assert_wake_units_installed() {
+  local unit bin
+  bin="$(readlink -f "$XGM_REPO")/bin/egpu-wake-log"
+  for unit in "${WAKE_UNITS[@]}"; do
+    assert_equal "$(cat "$ROOT/etc/systemd/system/$unit")" "$(sed "s|@EGPU_WAKE_LOG@|$bin|g" "$XGM_REPO/assets/services/$unit")"
+    refute grep -q '@EGPU_WAKE_LOG@' "$ROOT/etc/systemd/system/$unit"
+    assert [ -e "$SHIM_STATE/enabled/$unit" ]
+  done
+  grep -qx "ExecStart=$bin before" "$ROOT/etc/systemd/system/xgmobile-sleep-log.service"
+  grep -qx "ExecStart=$bin after" "$ROOT/etc/systemd/system/xgmobile-wake-log.service"
+  assert_called_before "systemctl daemon-reload" "systemctl enable ${WAKE_UNITS[*]}"
+}
+
+@test "steamos/amd: sleep/wake diagnostics installed and enabled, without the read-only toggle" {
+  egpu_appears amd
+  sync_service_installed
+  run_plugin_script egpu-enable amd
+  assert_success
+  [[ "$LOG" == *"Installing the sleep/wake diagnostics (sleep_wake.log)..."* ]]
+  assert_wake_units_installed
+  refute_called "steamos-readonly"
+}
+
+@test "cachyos/amd: sleep/wake diagnostics installed too" {
+  set_os cachyos
+  no_steamos_readonly
+  egpu_appears amd
+  sync_service_installed
+  run_plugin_script egpu-enable amd
+  assert_success
+  assert_wake_units_installed
+}
+
+@test "sleep/wake diagnostics already installed and enabled: not rewritten, no reload" {
+  egpu_appears amd
+  sync_service_installed
+  run_plugin_script egpu-enable amd
+  assert_success
+  : > "$SHIM_LOG"
+  # Enabled again with the XG Mobile still on (it reuses the eGPU's card).
+  run_plugin_script egpu-enable amd
+  assert_success
+  [[ "$LOG" != *"Installing the sleep/wake diagnostics"* ]]
+  refute_called "systemctl enable ${WAKE_UNITS[*]}"
+  refute_called "systemctl daemon-reload"
+}
+
+@test "sleep/wake diagnostics outdated (another plugin path): rewritten and enabled" {
+  egpu_appears amd
+  sync_service_installed
+  printf '%s\n' '[Service]' 'ExecStart=/old/path/egpu-wake-log after' > "$ROOT/etc/systemd/system/xgmobile-wake-log.service"
+  mkdir -p "$SHIM_STATE/enabled"
+  touch "$SHIM_STATE/enabled/xgmobile-wake-log.service" "$SHIM_STATE/enabled/xgmobile-sleep-log.service"
+  run_plugin_script egpu-enable amd
+  assert_success
+  assert_wake_units_installed
+}
+
+@test "nvidia: no sleep/wake diagnostics installed" {
+  nvidia_ready steamos
+  sync_service_installed
+  run_plugin_script egpu-enable nvidia
+  assert_success
+  local unit
+  for unit in "${WAKE_UNITS[@]}"; do
+    assert [ ! -e "$ROOT/etc/systemd/system/$unit" ]
+  done
+  [[ "$LOG" != *"sleep/wake diagnostics"* ]]
+}

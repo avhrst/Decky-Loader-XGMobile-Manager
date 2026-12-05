@@ -5,6 +5,7 @@
 #   XG Mobile not active: undo everything egpu-enable injected, so a boot without the XG Mobile
 #     (powered off while enabled, never ejected) doesn't come up on a missing GPU.
 #   XG Mobile active with an NVIDIA eGPU: refresh the DRM node variables for this boot.
+#   XG Mobile active with an AMD eGPU: refresh WLR_DRM_DEVICES (card numbers change between boots).
 #   SteamOS: Game Mode is pinned to an active AMD eGPU (xgm_vk_pin_sync) and unpinned otherwise.
 ROOT="${XGM_ROOT:-}"
 # shellcheck source=bin/xgm-common.sh
@@ -69,13 +70,6 @@ if [ "$OS_TYPE" = "steamos" ]; then
   fi
 fi
 
-# Graceful exit for AMD users
-if [ "$EGPU_VENDOR" != "0x10de" ]; then
-  echo "No NVIDIA eGPU detected. Native amdgpu drivers do not require DRM environment sync."
-  echo "Sync complete (Skipped cleanly)."
-  exit 0
-fi
-
 # nvidia is loaded at boot (udev autoloads it for the eGPU), but nvidia-drm registers the eGPU's DRM
 # card a few seconds later, asynchronously: at boot it can still be missing here. Wait for it, up to
 # XGM_CARD_WAIT s (10): with `udevadm wait` on its by-path link (systemd 251+), else by polling sysfs.
@@ -131,6 +125,51 @@ reload_nvidia() {
   echo "NVIDIA modules reloaded."
 }
 
+# find_cards: sets EGPU_CARD and IGPU_CARD (/dev/dri/cardN) for this boot: the eGPU's card node,
+# and the iGPU's (any other card, the boot VGA device preferred). Empty if not found.
+find_cards() {
+  local card
+  EGPU_CARD=""
+  IGPU_CARD=""
+  for card in $ROOT/sys/class/drm/card*; do
+    [[ "$(basename $card)" =~ ^card[0-9]+$ ]] || continue
+    [ -e "$card/device" ] || continue
+    if [ "$(readlink -f $card/device)" = "$EGPU_PCI" ]; then
+      EGPU_CARD="/dev/dri/$(basename $card)"
+    elif [ -z "$IGPU_CARD" ] || [ "$(cat $card/device/boot_vga 2>/dev/null)" = "1" ]; then
+      IGPU_CARD="/dev/dri/$(basename $card)"
+    fi
+  done
+}
+
+# AMD eGPU: amdgpu needs no driver fix-ups, but WLR_DRM_DEVICES (written by egpu-enable) names card
+# nodes, and their numbers change between boots: booted with the XG Mobile on, the eGPU can be
+# card0 and the iGPU card1, the reverse of a hot-plug. Rewritten for this boot as one line (older
+# versions could leave duplicates); left alone when egpu-enable didn't write it.
+if [ "$EGPU_VENDOR" != "0x10de" ]; then
+  echo "No NVIDIA eGPU detected. Native amdgpu drivers do not require a driver sync."
+  if ! grep -q '^WLR_DRM_DEVICES=' "$ROOT/etc/environment" 2>/dev/null; then
+    echo "Sync complete (Skipped cleanly)."
+    exit 0
+  fi
+  egpu_card_present || wait_for_card
+  find_cards
+  if [ -z "$EGPU_CARD" ] || [ -z "$IGPU_CARD" ]; then
+    echo "WARNING: the eGPU's or the iGPU's DRM card wasn't found within ${CARD_WAIT}s; WLR_DRM_DEVICES left as it was."
+    exit 0
+  fi
+  NEW="WLR_DRM_DEVICES=$EGPU_CARD:$IGPU_CARD"
+  if [ "$(grep '^WLR_DRM_DEVICES=' "$ROOT/etc/environment")" = "$NEW" ]; then
+    echo "WLR_DRM_DEVICES is current: $EGPU_CARD (eGPU) : $IGPU_CARD (iGPU)"
+  elif xgm_set_env_line "$ROOT/etc/environment" WLR_DRM_DEVICES "$EGPU_CARD:$IGPU_CARD"; then
+    echo "WLR_DRM_DEVICES updated for this boot: $EGPU_CARD (eGPU) : $IGPU_CARD (iGPU)"
+  else
+    echo "WARNING: couldn't update WLR_DRM_DEVICES in the system environment file."
+  fi
+  echo "Sync complete (AMD)."
+  exit 0
+fi
+
 if egpu_card_present; then
   echo "eGPU DRM card already present"
 else
@@ -145,18 +184,7 @@ else
   fi
 fi
 
-# The eGPU's card node, and the iGPU's: any other card, the boot VGA device preferred.
-EGPU_CARD=""
-IGPU_CARD=""
-for card in $ROOT/sys/class/drm/card*; do
-  [[ "$(basename $card)" =~ ^card[0-9]+$ ]] || continue
-  [ -e "$card/device" ] || continue
-  if [ "$(readlink -f $card/device)" = "$EGPU_PCI" ]; then
-    EGPU_CARD="/dev/dri/$(basename $card)"
-  elif [ -z "$IGPU_CARD" ] || [ "$(cat $card/device/boot_vga 2>/dev/null)" = "1" ]; then
-    IGPU_CARD="/dev/dri/$(basename $card)"
-  fi
-done
+find_cards
 
 if [ -z "$EGPU_CARD" ] || [ -z "$IGPU_CARD" ]; then
   echo "WARNING: the eGPU's DRM card didn't appear within ${CARD_WAIT}s${RELOADED:+ after the NVIDIA reload} (or no iGPU card); sync aborted."

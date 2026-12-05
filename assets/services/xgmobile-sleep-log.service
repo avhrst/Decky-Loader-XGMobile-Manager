@@ -1,0 +1,15 @@
+[Unit]
+Description=XG Mobile sleep diagnostics (before sleep)
+# Installed by XG Mobile Manager for an AMD XG Mobile: logs the GPU state just before the system
+# sleeps (sleep_wake.log). Read-only and quick; a failure never stops the sleep. Inert once the
+# plugin is removed. @EGPU_WAKE_LOG@ is replaced with the plugin's bin/egpu-wake-log at install.
+Before=sleep.target
+ConditionFileIsExecutable=@EGPU_WAKE_LOG@
+
+[Service]
+Type=oneshot
+ExecStart=@EGPU_WAKE_LOG@ before
+TimeoutStartSec=15
+
+[Install]
+WantedBy=sleep.target

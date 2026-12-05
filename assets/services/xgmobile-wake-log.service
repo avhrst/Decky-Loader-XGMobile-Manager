@@ -1,0 +1,16 @@
+[Unit]
+Description=XG Mobile wake diagnostics (after wake)
+# Installed by XG Mobile Manager for an AMD XG Mobile: logs the GPU state right after the system
+# wakes and again 30 s and 2 min later (sleep_wake.log). Read-only. Type=exec, so its wait never holds up
+# anything, including the next sleep. Inert once the plugin is removed. @EGPU_WAKE_LOG@ is replaced
+# with the plugin's bin/egpu-wake-log at install.
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+ConditionFileIsExecutable=@EGPU_WAKE_LOG@
+
+[Service]
+Type=exec
+ExecStart=@EGPU_WAKE_LOG@ after
+TimeoutStopSec=10
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

@@ -193,14 +193,15 @@ cold_boot_symmetry() {
   refute_called "steamos-readonly"
 }
 
-@test "active + amd eGPU (not 0x10de): environment untouched, only the Game Mode GPU pin written" {
+@test "active + amd eGPU (not 0x10de): WLR_DRM_DEVICES already current, only the Game Mode GPU pin written" {
   egpu_present amd
   echo "WLR_DRM_DEVICES=/dev/dri/card1:/dev/dri/card0" >> "$ROOT/etc/environment"
   local before
   before="$(cat "$ROOT/etc/environment")"
   run_sync
   assert_success
-  [[ "$LOG" == *"Skipped cleanly"* ]]
+  [[ "$LOG" == *"WLR_DRM_DEVICES is current: /dev/dri/card1 (eGPU) : /dev/dri/card0 (iGPU)"* ]]
+  [[ "$LOG" == *"Sync complete (AMD)."* ]]
   assert_equal "$(cat "$ROOT/etc/environment")" "$before"
   refute_called "steamos-readonly"
   # The pin (gaming-pin.bats has the details) is the only change; no environment is set or unset.
@@ -209,6 +210,58 @@ cold_boot_symmetry() {
   refute_called "systemctl unset-environment"
   refute_called "systemctl --user set-environment"
   refute_called "systemctl --user unset-environment"
+}
+
+# Seen on an Ally with an AMD XG Mobile: booted with the XG Mobile on, the eGPU became card0 and the
+# iGPU card1, but /etc/environment still had the hot-plug order from an earlier boot, twice.
+@test "active + amd eGPU, booted with it on (eGPU card0): stale, duplicated WLR_DRM_DEVICES rewritten as one line" {
+  gpu_numbering card1 renderD129 card0 renderD128
+  egpu_present amd
+  printf '%s\n' "WLR_DRM_DEVICES=/dev/dri/card1:/dev/dri/card0" "FOO=bar" "WLR_DRM_DEVICES=/dev/dri/card1:/dev/dri/card0" >> "$ROOT/etc/environment"
+  run_sync
+  assert_success
+  [[ "$LOG" == *"WLR_DRM_DEVICES updated for this boot: /dev/dri/card0 (eGPU) : /dev/dri/card1 (iGPU)"* ]]
+  run cat "$ROOT/etc/environment"
+  assert_output "$(printf '%s\n' 'PATH="/usr/local/sbin:/usr/local/bin:/usr/bin"' 'LANG=en_US.UTF-8' \
+    'WLR_DRM_DEVICES=/dev/dri/card0:/dev/dri/card1' 'FOO=bar')"
+  # /etc is writable on SteamOS; nothing else is touched.
+  refute_called "steamos-readonly"
+  refute_called "systemctl set-environment"
+  refute_called "systemctl --user set-environment"
+}
+
+@test "active + amd eGPU, no WLR_DRM_DEVICES in /etc/environment: skipped cleanly, nothing waited for or written" {
+  egpu_present amd
+  cp "$ROOT/etc/environment" "$BATS_TEST_TMPDIR/environment.before"
+  run_sync
+  assert_success
+  [[ "$LOG" == *"Skipped cleanly"* ]]
+  cmp "$BATS_TEST_TMPDIR/environment.before" "$ROOT/etc/environment"
+  refute_called "udevadm"
+}
+
+@test "active + amd eGPU, card registered late: waited for, then WLR_DRM_DEVICES refreshed" {
+  gpu_numbering card1 renderD129 card0 renderD128
+  egpu_present amd
+  egpu_card_later
+  echo "WLR_DRM_DEVICES=/dev/dri/card1:/dev/dri/card0" >> "$ROOT/etc/environment"
+  run_sync
+  assert_success
+  assert_called "udevadm wait --timeout=10 $ROOT/dev/dri/by-path/pci-0000:01:00.0-card"
+  run grep WLR_DRM_DEVICES "$ROOT/etc/environment"
+  assert_output "WLR_DRM_DEVICES=/dev/dri/card0:/dev/dri/card1"
+}
+
+@test "active + amd eGPU, card never registered: WARNING, WLR_DRM_DEVICES left as it was, exit 0" {
+  egpu_present amd
+  egpu_card_later
+  udevadm_wait timeout
+  echo "WLR_DRM_DEVICES=/dev/dri/card1:/dev/dri/card0" >> "$ROOT/etc/environment"
+  cp "$ROOT/etc/environment" "$BATS_TEST_TMPDIR/environment.before"
+  run_sync
+  assert_success
+  [[ "$LOG" == *"WARNING: the eGPU's or the iGPU's DRM card wasn't found within 10s; WLR_DRM_DEVICES left as it was."* ]]
+  cmp "$BATS_TEST_TMPDIR/environment.before" "$ROOT/etc/environment"
 }
 
 @test "active + amd eGPU on cachyos: skipped cleanly, systemctl never called" {

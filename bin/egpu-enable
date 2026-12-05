@@ -125,6 +125,29 @@ if [[ "$OS_TYPE" == "steamos" || "$OS_TYPE" == *"cachyos"* ]];  then
     systemctl enable "$SYNC_UNIT"
     xgm_ro_enable
   fi
+
+  # Sleep/wake diagnostics (AMD XG Mobile): bin/egpu-wake-log logs the GPU state before each sleep
+  # and after each wake (sleep_wake.log), to find why games can be slow on the XG Mobile after a
+  # wake. Read-only. The units point at this plugin's bin/egpu-wake-log (written from the
+  # templates in assets/services); /etc is writable, so no read-only toggle is needed. Rewritten
+  # only when they differ or aren't enabled.
+  if [ "$VENDOR" = "amd" ]; then
+    WAKE_BIN="$REPO_ROOT/bin/egpu-wake-log"
+    WAKE_UNITS=(xgmobile-sleep-log.service xgmobile-wake-log.service)
+    WAKE_CHANGED=0
+    for unit in "${WAKE_UNITS[@]}"; do
+      want=$(sed "s|@EGPU_WAKE_LOG@|$WAKE_BIN|g" "$REPO_ROOT/assets/services/$unit" 2>/dev/null) || continue
+      if [ "$want" != "$(cat $ROOT/etc/systemd/system/$unit 2>/dev/null)" ] || ! systemctl is-enabled --quiet "$unit"; then
+        printf '%s\n' "$want" > $ROOT/etc/systemd/system/$unit
+        WAKE_CHANGED=1
+      fi
+    done
+    if [ "$WAKE_CHANGED" -eq 1 ]; then
+      echo "Installing the sleep/wake diagnostics (sleep_wake.log)..."
+      systemctl daemon-reload
+      systemctl enable "${WAKE_UNITS[@]}" 2>/dev/null || echo "WARNING: couldn't enable the sleep/wake diagnostics."
+    fi
+  fi
 fi
 
 if [ -L $ROOT/usr/lib/systemd/system-sleep/egpu-resume-fix ] || [ -f $ROOT/usr/lib/systemd/system-sleep/egpu-resume-fix ]; then

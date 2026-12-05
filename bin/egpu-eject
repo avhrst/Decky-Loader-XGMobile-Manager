@@ -15,9 +15,11 @@ CANCEL_MARKER="$DATA_DIR/last_eject_cancelled"
 rm -f "$CANCEL_MARKER" "$DATA_DIR/last_result.json"
 # The previous run's log is kept as eject_<vendor>.prev.log (replacing an older one).
 [ -f "$LOG_DIR/eject_${VENDOR}.log" ] && mv -f "$LOG_DIR/eject_${VENDOR}.log" "$LOG_DIR/eject_${VENDOR}.prev.log"
-exec > "$LOG_DIR/eject_${VENDOR}.log" 2>&1
+EJECT_LOG="$LOG_DIR/eject_${VENDOR}.log"
+exec > "$EJECT_LOG" 2>&1
 
 echo "--- XG Mobile Eject ($VENDOR) Started at $(date) ---"
+EJECT_START=$(_xgm_now_cs)
 DM_SERVICE=$(xgm_dm_service)
 echo "Display manager: $DM_SERVICE"
 
@@ -286,6 +288,7 @@ if [ "$RELEASE" -eq 1 ]; then
     fi
     date +%s > "$CANCEL_MARKER"
     echo "Starting $DM_SERVICE..."
+    xgm_flush_log "$EJECT_LOG"
     systemctl start "$DM_SERVICE"
     exit 7
   fi
@@ -351,8 +354,14 @@ if [[ "$OS_TYPE" == "steamos" || "$OS_TYPE" == *"cachyos"* ]]; then
   fi
 fi
 
-# Hardware Deactivation
+# Hardware Deactivation. The ASUS firmware call can block for half a minute (27 s seen on an Ally
+# with an AMD XG Mobile, 5 s on another eject), with the screen black. The log is flushed first, so
+# a forced power-off during it still shows where the eject was.
+echo "Switching the XG Mobile off..."
+xgm_flush_log "$EJECT_LOG"
+SWITCH_START=$(_xgm_now_cs)
 xgm_write_egpu_enable 0 "$ENABLE_PATH"
+echo "egpu_enable switched off in $(_xgm_secs "$(_xgm_since "$SWITCH_START")")s"
 echo 1 > $ROOT/sys/bus/pci/rescan
 
 # Wait for the eGPU's PCI device to go away (none recorded: nothing to wait for).
@@ -391,7 +400,9 @@ if [ "$OS_TYPE" = "steamos" ]; then
 fi
 
 restart_holder_units
+echo "Eject took $(_xgm_secs "$(_xgm_since "$EJECT_START")")s so far; the handheld UI takes a few more seconds to show."
 echo "Starting $DM_SERVICE..."
+xgm_flush_log "$EJECT_LOG"
 systemctl start "$DM_SERVICE" #--no-block
 
 #if [ $SUPERGFX_TRIG == 1 ]; then
@@ -423,3 +434,4 @@ fi
 
 echo "--- Eject Finished: Back to Handheld Mode ---"
 ln -sf "$LOG_DIR/eject_${VENDOR}.log" "$LOG_DIR/eject_latest.log"
+xgm_flush_log "$EJECT_LOG"

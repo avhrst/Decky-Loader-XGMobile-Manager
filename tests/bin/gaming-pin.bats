@@ -524,6 +524,25 @@ check_no_pin_at_boot() {
   assert [ ! -e "$PIN.tmp.12345" ]
 }
 
+@test "remove-gaming-pin: the sleep/wake diagnostics units are disabled and removed, then a reload" {
+  local unit
+  mkdir -p "$SHIM_STATE/enabled"
+  for unit in xgmobile-sleep-log.service xgmobile-wake-log.service; do
+    printf '%s\n' '[Service]' "ExecStart=/x/bin/egpu-wake-log" > "$ROOT/etc/systemd/system/$unit"
+    touch "$SHIM_STATE/enabled/$unit"
+  done
+  run_script remove-gaming-pin "$LOG_DIR"
+  assert_success
+  for unit in xgmobile-sleep-log.service xgmobile-wake-log.service; do
+    assert [ ! -e "$ROOT/etc/systemd/system/$unit" ]
+    assert [ ! -e "$SHIM_STATE/enabled/$unit" ]
+    [[ "$output" == *"Removed $unit (sleep/wake diagnostics)."* ]]
+  done
+  assert_called_before "systemctl disable xgmobile-wake-log.service" "systemctl daemon-reload"
+  # The boot safety net isn't the uninstaller's business here.
+  refute_called "systemctl disable xgmobile-boot-sync.service"
+}
+
 # ---------------------------------------------------------------- built-in screen
 # Pinned, gamescope never drives the built-in panel, and the kernel console kept it lit. The
 # connector's sysfs status is forced "off" while pinned and back to "detect" when the pin goes. In

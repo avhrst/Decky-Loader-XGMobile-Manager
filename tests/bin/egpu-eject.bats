@@ -179,6 +179,36 @@ symmetry_amd() {
   assert_equal "$(readlink "$LOG_DIR/eject_latest.log")" "$LOG_DIR/eject_amd.log"
 }
 
+# A black screen during an eject often ends in a forced power-off. The log is written to disk
+# before the firmware switch-off (which blocked for 27 s on an AMD XG Mobile) and before the display
+# manager starts, so the last lines aren't lost; the switch-off and total times are logged.
+@test "log flushed before the switch-off and before the DM start; switch-off and eject times logged" {
+  egpu_present amd
+  run_plugin_script egpu-eject amd
+  assert_success
+  local log="$LOG_DIR/eject_amd.log" syncs drop start
+  mapfile -t syncs < <(grep -nFx -- "sync -- $log" "$SHIM_LOG" | cut -d: -f1)
+  assert_equal "${#syncs[@]}" 3
+  # 1st: before the switch-off (the drop wait's sleep comes after it); 2nd: before the DM start;
+  # 3rd: at the end.
+  drop=$(grep -nx 'sleep 1' "$SHIM_LOG" | tail -n 1 | cut -d: -f1)
+  start=$(grep -nFx 'systemctl start sddm.service' "$SHIM_LOG" | cut -d: -f1)
+  [ "${syncs[0]}" -lt "$drop" ] || fail "no flush before the switch-off"
+  [ "$drop" -lt "${syncs[1]}" ] && [ "${syncs[1]}" -lt "$start" ] || fail "no flush right before the DM start"
+  [ "$start" -lt "${syncs[2]}" ] || fail "no flush at the end"
+  [[ "$LOG" =~ "Switching the XG Mobile off..."$'\n'"egpu_enable switched off in "[0-9]+\.[0-9]{2}s ]]
+  [[ "$LOG" =~ "Eject took "[0-9]+\.[0-9]{2}"s so far; the handheld UI takes a few more seconds to show."$'\n'"Starting sddm.service..." ]]
+}
+
+@test "cancelled eject (exit 7): log flushed before the DM start" {
+  egpu_present amd
+  gpu_holders unkillable
+  run_plugin_script egpu-eject amd
+  assert_failure 7
+  assert_called_before "sync -- $LOG_DIR/eject_amd.log" "systemctl start sddm.service"
+  [[ "$LOG" != *"Switching the XG Mobile off"* ]]
+}
+
 @test "cachyos + plasmalogin: plasmalogin stopped then started, sddm never touched" {
   set_os cachyos
   no_steamos_readonly

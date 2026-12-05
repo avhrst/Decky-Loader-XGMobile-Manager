@@ -21,7 +21,7 @@ source "$XGM_REPO/tests/bin/helpers/fake_gpu.bash"
 source "$XGM_REPO/tests/bin/helpers/timeline.bash"
 
 # Real tools the scripts (and the shims) are allowed to use.
-SANDBOX_TOOLS=(bash env cat grep sed awk ls mkdir mv rm ln chmod cp head tail wc xargs cut tr echo date readlink dirname basename touch sort true false printf tee install rmdir)
+SANDBOX_TOOLS=(bash env cat grep sed awk od ls mkdir mv rm ln chmod cp head tail wc xargs cut tr echo date readlink dirname basename touch sort true false printf tee install rmdir)
 
 refuse_root() {
   if [ "$EUID" -eq 0 ]; then
@@ -425,7 +425,7 @@ enable_supergfxctl() { ln -sf "$XGM_OPTIONAL_SHIMS/supergfxctl" "$OPTBIN/supergf
 # run_script <bin name> [args...]
 # Runs bin/<name> (or $XGM_BIN_DIR/<name>) in a clean environment on the sandbox PATH, with
 # LANG=C unless $SANDBOX_LANG is set, the fake clock (XGM_FAKE_CLOCK), and XGM_WAIT_POLL,
-# XGM_WAIT_CAP, XGM_HUNG_AFTER, XGM_RESTART_CAP and XGM_CARD_WAIT if set. Sets bats' $status/$output, and
+# XGM_WAIT_CAP, XGM_HUNG_AFTER, XGM_RESTART_CAP, XGM_CARD_WAIT and XGM_WAKE_SAMPLES if set. Sets bats' $status/$output, and
 # $LOG to the contents of every log file the run wrote to LOG_DIR. LOG_DIR is emptied first,
 # unless KEEP_LOG_DIR=1 (tests that seed it, e.g. migrate-logs).
 run_script() {
@@ -433,9 +433,9 @@ run_script() {
   shift
   [ -n "${ROOT:-}" ] || fail "run_script: call make_root first"
   [ "${KEEP_LOG_DIR:-0}" = "1" ] || find "$LOG_DIR" -mindepth 1 -delete
-  # The wait tunables (bin/xgm-common.sh, bin/egpu-sync) pass through when a test sets them.
+  # The wait tunables (bin/xgm-common.sh, bin/egpu-sync, bin/egpu-wake-log) pass through when a test sets them.
   local var tunables=()
-  for var in XGM_WAIT_POLL XGM_WAIT_CAP XGM_HUNG_AFTER XGM_RESTART_CAP XGM_CARD_WAIT; do
+  for var in XGM_WAIT_POLL XGM_WAIT_CAP XGM_HUNG_AFTER XGM_RESTART_CAP XGM_CARD_WAIT XGM_WAKE_SAMPLES; do
     [ -n "${!var:-}" ] && tunables+=("$var=${!var}")
   done
   run env -i \

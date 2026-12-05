@@ -4,7 +4,9 @@
 # _uninstall when the plugin is removed; also safe to run by hand for a rollback:
 #   sudo ~/homebrew/plugins/xgmobile-manager/bin/remove-gaming-pin
 # Only that one file, and only if XG Mobile Manager wrote it; the built-in screen the pin turned
-# off comes back. It never touches the NVIDIA drivers
+# off comes back. Also disables and removes the
+# sleep/wake diagnostics units egpu-enable installs for an AMD XG Mobile (xgmobile-sleep-log and
+# xgmobile-wake-log.service; read-only, inert without the plugin). It never touches the NVIDIA drivers
 # (that's uninstall.sh) or the eGPU environment. Takes an optional log dir; always exits 0 once the
 # helper is loaded.
 # shellcheck disable=SC2034  # the test convention; xgm-common.sh reads XGM_ROOT itself
@@ -25,10 +27,27 @@ remove_pin() {
   fi
 }
 
+remove_wake_log() {
+  local unit removed=0
+  for unit in xgmobile-sleep-log.service xgmobile-wake-log.service; do
+    [ -e "$ROOT/etc/systemd/system/$unit" ] || continue
+    systemctl disable "$unit" 2>/dev/null || true
+    rm -f "$ROOT/etc/systemd/system/$unit"
+    echo "Removed $unit (sleep/wake diagnostics)."
+    removed=1
+  done
+  [ "$removed" -eq 0 ] || systemctl daemon-reload 2>/dev/null || true
+}
+
+cleanup() {
+  remove_pin
+  remove_wake_log
+}
+
 # Logged, and shown on the terminal when run by hand.
 if mkdir -p "$LOG_DIR" 2>/dev/null && : > "$LOG_DIR/remove_gaming_pin.log" 2>/dev/null; then
-  remove_pin 2>&1 | tee "$LOG_DIR/remove_gaming_pin.log"
+  cleanup 2>&1 | tee "$LOG_DIR/remove_gaming_pin.log"
 else
-  remove_pin 2>&1
+  cleanup 2>&1
 fi
 exit 0

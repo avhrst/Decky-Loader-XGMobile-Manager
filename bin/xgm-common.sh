@@ -489,6 +489,26 @@ xgm_write_egpu_enable() {
   return 0
 }
 
+# xgm_flush_log <file>: writes the log to disk now. A black screen during a switch often ends in a
+# forced power-off, which otherwise loses the last lines (the ones that say where it stopped).
+# sync with a file argument needs coreutils 8.24+; else everything is synced.
+xgm_flush_log() {
+  sync -- "$1" 2>/dev/null || sync 2>/dev/null || true
+}
+
+# xgm_set_env_line <file> <VAR> <value>: leaves exactly one VAR=value line in an environment file
+# (/etc/environment), where the first VAR= line was, or appended if there was none. Other VAR=
+# lines (duplicates, stale values from an earlier boot) are removed; other lines are untouched. The
+# file is rewritten in place, so its owner and mode stay. Fails if the file can't be read.
+xgm_set_env_line() {
+  local file="$1" var="$2" value="$3" new
+  new=$(awk -v v="$var" -v line="$var=$value" '
+    index($0, v "=") == 1 { if (!done) { print line; done = 1 }; next }
+    { print }
+    END { if (!done) print line }' "$file" 2>/dev/null) || return 1
+  printf '%s\n' "$new" > "$file"
+}
+
 # xgm_egpu_pci_paths <data_dir> [strict]: the eGPU's PCI device dir(s) in sysfs, one per line,
 # resolved in this order:
 #   1. the PCI address egpu-enable recorded in <data_dir>/egpu_pci_address, if that device exists

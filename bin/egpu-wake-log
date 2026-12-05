@@ -1,0 +1,212 @@
+#!/bin/bash
+# Sleep/wake diagnostics for the XG Mobile, run by xgmobile-wake-log.service (egpu-enable installs it
+# for an AMD XG Mobile on SteamOS/CachyOS):
+#   egpu-wake-log before [log dir]   just before the system sleeps (the unit's ExecStart)
+#   egpu-wake-log after  [log dir]   after it wakes: a snapshot right away, then one at each of
+#                                    XGM_WAKE_SAMPLES seconds after the wake ("30 120"), to tell a
+#                                    slow recovery from one that never comes
+# Writes sleep_wake.log (the previous sleep's is kept as sleep_wake.prev.log). Only reads: it
+# changes nothing, and does nothing while the XG Mobile is off. Always exits 0, so it never holds
+# up a sleep.
+#
+# Each snapshot shows, per GPU: the PCIe link (and every bridge up to the root port), clocks,
+# load, and which processes use it, with how much of their memory is in VRAM, in system RAM (GTT),
+# and evicted from VRAM. After a wake, a game that's slow on the XG Mobile shows here either on the
+# wrong GPU, with its memory evicted, on a slower link, or with the clocks stuck low. The eGPU's
+# power draw, power cap and temperatures, and the handheld's power limits (ppt), platform profile,
+# CPU clocks and CPU pressure tell a throttled eGPU from one held back by the CPU (load below 100%
+# with low clocks). For the CPU, the APU's SMU metrics give each core's real clock and the
+# firmware's throttle bits, which cpufreq doesn't show.
+ROOT="${XGM_ROOT:-}"
+# shellcheck source=bin/xgm-common.sh
+. "$(dirname "$(readlink -f "$0")")/xgm-common.sh" || { echo "ERROR: xgm-common.sh is missing. Reinstall XG Mobile Manager."; exit 0; }
+MODE="$1"
+LOG_DIR="${2:-$(xgm_log_dir)}"
+SAMPLES="${XGM_WAKE_SAMPLES:-30 120}"
+LOG="$LOG_DIR/sleep_wake.log"
+
+case "$MODE" in
+  before|after) ;;
+  *) echo "Usage: egpu-wake-log before|after [log dir]"; exit 0 ;;
+esac
+
+mkdir -p "$LOG_DIR" 2>/dev/null || exit 0
+if [ "$MODE" = "before" ]; then
+  [ -f "$LOG" ] && mv -f "$LOG" "$LOG_DIR/sleep_wake.prev.log"
+  exec > "$LOG" 2>&1
+else
+  exec >> "$LOG" 2>&1
+fi
+
+# The current level of a pp_dpm_* table (the line marked with *), e.g. "8.0GT/s, x4 619Mhz"; "?" if
+# no table or no level is marked (the clock can sit between levels for a moment).
+dpm_current() {
+  local cur
+  cur=$(sed -n 's/^[^:]*: *\(.*[^ ]\) *\*.*$/\1/p' "$1" 2>/dev/null | head -n 1)
+  echo "${cur:-?}"
+}
+
+# <value> <unit> as MiB (fdinfo sizes are in B, KiB or MiB).
+to_mib() {
+  awk -v n="$1" -v u="$2" 'BEGIN {
+    if (u == "KiB") n /= 1024; else if (u == "GiB") n *= 1024; else if (u != "MiB") n /= 1048576
+    printf "%d", n }'
+}
+
+# The processes that have a DRM client open, one line per process and GPU:
+# <pid> <command> <pci address> vram=<MiB> gtt=<MiB> evicted=<MiB>. One client is counted once,
+# however many file descriptors share it.
+gpu_clients() {
+  local fd pid comm
+  # One grep over every fdinfo finds the DRM clients; the rest of the work is only for those.
+  grep -l '^drm-pdev:' $ROOT/proc/[0-9]*/fdinfo/* 2>/dev/null | while IFS= read -r fd; do
+    pid=${fd#"$ROOT"/proc/}
+    pid=${pid%%/*}
+    awk -v pid="$pid" '
+      /^drm-client-id:/ { id = $2 }
+      /^drm-pdev:/ { pdev = $2 }
+      /^drm-resident-vram:/ { vram = $2 " " $3 }
+      /^drm-resident-gtt:/ { gtt = $2 " " $3 }
+      /^amd-evicted-vram:/ { ev = $2 " " $3 }
+      END { if (pdev != "") print pid, id, pdev, (vram == "" ? "0 B" : vram), (gtt == "" ? "0 B" : gtt), (ev == "" ? "0 B" : ev) }
+    ' "$fd" 2>/dev/null
+  done | sort -u -k1,2 | while read -r pid _id pdev vn vu gn gu en eu; do
+    echo "$pid $pdev $(to_mib "$vn" "$vu") $(to_mib "$gn" "$gu") $(to_mib "$en" "$eu")"
+  done | awk '{ k = $1 " " $2; v[k] += $3; g[k] += $4; e[k] += $5 } END { for (k in v) print k, v[k], g[k], e[k] }' \
+    | sort -k2,2 -k3,3nr | while read -r pid pdev vram gtt ev; do
+      comm=$(cat "$ROOT/proc/$pid/comm" 2>/dev/null)
+      echo "  $pid ${comm:-?} on $pdev: vram=${vram}MiB gtt=${gtt}MiB evicted=${ev}MiB"
+    done
+}
+
+# <file> in watts from microwatts; "?" if unreadable.
+uw_to_w() {
+  local v
+  v=$(cat "$1" 2>/dev/null) && [[ "$v" =~ ^[0-9]+$ ]] && echo $((v / 1000000)) || echo "?"
+}
+
+# The GPU's hwmon line: power draw (average) and cap in W, every labelled temperature in °C and the
+# fan speed, e.g. "power=148W cap=165W edge=61C junction=80C mem=70C fan=1650rpm". Empty without hwmon.
+gpu_hwmon() {
+  local hw t label out
+  for hw in "$1"/hwmon/hwmon*; do
+    [ -d "$hw" ] || continue
+    out="power=$(uw_to_w "$hw/power1_average")W cap=$(uw_to_w "$hw/power1_cap")W"
+    for t in "$hw"/temp*_input; do
+      [ -e "$t" ] || continue
+      label=$(cat "${t%_input}_label" 2>/dev/null) || label=$(basename "${t%_input}")
+      out="$out $label=$(( $(cat "$t" 2>/dev/null || echo 0) / 1000 ))C"
+    done
+    [ -e "$hw/fan1_input" ] && out="$out fan=$(cat "$hw/fan1_input" 2>/dev/null)rpm"
+    echo "  $out"
+    return
+  done
+}
+
+# The handheld's side: power limits (asus-armoury firmware attributes; the asus-nb-wmi ppt files
+# aren't readable on every kernel), platform profile, CPU governor and EPP, CPU clocks across the
+# cores, and CPU pressure (the share of the last 10 s some task waited for a CPU).
+system_state() {
+  local a ppt="" fa v
+  fa=$(ls -d $ROOT/sys/class/firmware-attributes/*/attributes 2>/dev/null | head -n 1)
+  for a in ppt_pl1_spl ppt_pl2_sppt ppt_pl3_fppt; do
+    v=$(cat "$fa/$a/current_value" 2>/dev/null) || v="?"
+    ppt="${ppt:+$ppt/}$v"
+  done
+  echo "System: ppt=${ppt}W (pl1/pl2/pl3) platform_profile=$(cat "$ROOT/sys/firmware/acpi/platform_profile" 2>/dev/null || echo ?)" \
+    "governor=$(cat "$ROOT/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor" 2>/dev/null || echo ?)" \
+    "epp=$(cat "$ROOT/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference" 2>/dev/null || echo ?)"
+  echo "  cpu $(cpu_mhz scaling_cur_freq) measured $(cpu_mhz cpuinfo_avg_freq)" \
+    "limits=$(khz_to_mhz "$ROOT/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq")-$(khz_to_mhz "$ROOT/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq")mhz" \
+    "pressure=$(sed -n 's/^some avg10=\([0-9.]*\).*/\1/p' "$ROOT/proc/pressure/cpu" 2>/dev/null)%"
+}
+
+# "mhz avg=<n> max=<n>" over every core's cpufreq/<file> (kHz); "mhz=?" without it. scaling_cur_freq
+# can be the requested clock and reads the same on every core; cpuinfo_avg_freq is measured (APERF/
+# MPERF), but an idle core reads low there, so only a busy one shows a cap.
+cpu_mhz() {
+  cat $ROOT/sys/devices/system/cpu/cpu[0-9]*/cpufreq/"$1" 2>/dev/null \
+    | awk '{ s += $1; if ($1 > m) m = $1; n++ } END { if (n) printf "mhz avg=%d max=%d", s / n / 1000, m / 1000; else printf "mhz=?" }'
+}
+
+# <file> in MHz from kHz; "?" if unreadable.
+khz_to_mhz() {
+  local v
+  v=$(cat "$1" 2>/dev/null) && [[ "$v" =~ ^[0-9]+$ ]] && echo $((v / 1000)) || echo "?"
+}
+
+# The APU's SMU view (gpu_metrics v2.1, Phoenix: ROG Ally / Ally X): the clock of each CPU core and
+# the firmware's throttler bits, e.g. "smu cores=544,544,...mhz throttle=0x00000000". These are what
+# the firmware enforces, so a CPU held down after a wake (PROCHOT, a power limit) shows here even
+# when cpufreq reads normal. Other layouts are named, not decoded. Empty without gpu_metrics or for a
+# dGPU (format 1).
+apu_smu() {
+  local f="$1/gpu_metrics" ver cores throttle
+  [ -r "$f" ] || return 0
+  ver=$(od -A n -t u1 -j 2 -N 2 "$f" 2>/dev/null | awk '{ print $1 "." $2 }')
+  case "$ver" in
+    2.1)
+      # struct gpu_metrics_v2_1: current_coreclk[8] (u16, MHz) at byte 88, throttle_status (u32) at 108.
+      cores=$(od -A n -t u2 -j 88 -N 16 "$f" 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if ($i != 65535) o = o (o == "" ? "" : ",") $i } END { print o }')
+      throttle=$(od -A n -t x4 -j 108 -N 4 "$f" 2>/dev/null | tr -d ' ')
+      echo "  smu cores=${cores:-?}mhz throttle=0x${throttle:-?}"
+      ;;
+    2.*) echo "  smu gpu_metrics v$ver (not decoded)" ;;
+  esac
+}
+
+snapshot() {
+  local dev pci up class cards node
+  echo "=== $1 at $(date '+%F %T') ==="
+  echo "egpu_enable=$(cat "$ROOT/sys/devices/platform/asus-nb-wmi/egpu_enable" 2>/dev/null)"
+  system_state
+  for dev in $ROOT/sys/bus/pci/devices/*; do
+    class=$(cat "$dev/class" 2>/dev/null)
+    [[ "$class" == 0x03* ]] || continue
+    pci=$(readlink -f "$dev")
+    cards=""
+    for node in "$pci"/drm/card*; do
+      [[ "$(basename "$node")" =~ ^card[0-9]+$ ]] && cards="${cards:+$cards }$(basename "$node")"
+    done
+    echo "GPU $(basename "$pci") $(cat "$pci/vendor" 2>/dev/null):$(cat "$pci/device" 2>/dev/null) boot_vga=$(cat "$pci/boot_vga" 2>/dev/null || echo -) card=$cards"
+    echo "  link $(cat "$pci/current_link_speed" 2>/dev/null) x$(cat "$pci/current_link_width" 2>/dev/null) (max $(cat "$pci/max_link_speed" 2>/dev/null) x$(cat "$pci/max_link_width" 2>/dev/null))"
+    up=$(dirname "$pci")
+    while [ -e "$up/current_link_speed" ]; do
+      echo "  bridge $(basename "$up") link $(cat "$up/current_link_speed" 2>/dev/null) x$(cat "$up/current_link_width" 2>/dev/null)"
+      up=$(dirname "$up")
+    done
+    echo "  busy=$(cat "$pci/gpu_busy_percent" 2>/dev/null || echo ?)% perf_level=$(cat "$pci/power_dpm_force_performance_level" 2>/dev/null || echo ?) runtime_pm=$(cat "$pci/power/runtime_status" 2>/dev/null || echo ?)"
+    echo "  sclk=$(dpm_current "$pci/pp_dpm_sclk") mclk=$(dpm_current "$pci/pp_dpm_mclk") pcie=$(dpm_current "$pci/pp_dpm_pcie")"
+    gpu_hwmon "$pci"
+    apu_smu "$pci"
+  done
+  echo "GPU clients:"
+  gpu_clients
+}
+
+if [ "$(cat "$ROOT/sys/devices/platform/asus-nb-wmi/egpu_enable" 2>/dev/null)" != "1" ]; then
+  echo "--- $MODE sleep at $(date '+%F %T'): XG Mobile not active, nothing logged ---"
+  exit 0
+fi
+
+if [ "$MODE" = "before" ]; then
+  snapshot "Before sleep"
+else
+  snapshot "Right after wake"
+  xgm_flush_log "$LOG"
+  waited=0
+  for at in $SAMPLES; do
+    [[ "$at" =~ ^[0-9]+$ ]] && [ "$at" -gt "$waited" ] || continue
+    sleep $((at - waited))
+    waited=$at
+    snapshot "${at}s after wake"
+    xgm_flush_log "$LOG"
+  done
+  # amdgpu logs its resume before "PM: suspend exit", so the window starts at the last
+  # "PM: suspend entry": the suspend and resume of this sleep, and anything since.
+  echo "Kernel GPU and PCIe messages since the last sleep:"
+  dmesg 2>/dev/null | awk '/PM: suspend entry/ { n = 0; delete l } { l[++n] = $0 } END { for (i = 1; i <= n; i++) print l[i] }' \
+    | grep -iE 'amdgpu|pcie|pciehp|aer|link|PM: suspend' | grep -vE 'Losing delta precision|uses VM inv eng' | tail -n 60 | sed 's/^/  /'
+fi
+xgm_flush_log "$LOG"
+exit 0
