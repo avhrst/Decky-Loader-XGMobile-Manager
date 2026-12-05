@@ -603,10 +603,12 @@ xgm_amd_egpu_check() {
 
 # xgm_vk_pin_remove: removes the pin (and any half-written temp file) if XG Mobile Manager wrote
 # it; a file without the marker is left in place. Sets XGM_VK_PIN_CHANGED=1 if something went.
-# Always returns 0.
+# Always returns 0. The built-in screen comes back either way (xgm_internal_panel_restore): unpinned,
+# Game Mode may start on the built-in GPU, which needs it.
 xgm_vk_pin_remove() {
   local file
   file=$(xgm_vk_pin_path)
+  xgm_internal_panel_restore
   rm -f "$file".tmp.* 2>/dev/null
   [ -e "$file" ] || return 0
   if ! xgm_vk_pin_is_ours "$file"; then
@@ -683,7 +685,55 @@ xgm_vk_pin_reload() {
   return 0
 }
 
-# xgm_vk_unpin <user>: removes the pin, and reloads the user manager if it was there.
+# --- Built-in screen while Game Mode is pinned (SteamOS, AMD XG Mobile) ---
+# Pinned, gamescope opens only the XG Mobile, so nothing takes over the GPU behind the built-in
+# panel. The kernel console (fbcon on that GPU's framebuffer) keeps driving the panel, which stays
+# lit beside the external display. Forcing its connector off ("off" in the connector's sysfs
+# status) makes the kernel treat the panel as unplugged: the console lets go of it and it goes
+# dark. The force is in memory only (a reboot clears it), survives sleep, and is put back to
+# "detect" (the kernel default) whenever the pin is removed, before any session starts on the
+# built-in GPU. Only built-in connector types are touched (eDP, LVDS, DSI); an external output never is.
+
+# xgm_internal_panels: the built-in panel connector dirs in sysfs, one per line.
+xgm_internal_panels() {
+  local c
+  for c in $ROOT/sys/class/drm/card*-eDP-* $ROOT/sys/class/drm/card*-LVDS-* $ROOT/sys/class/drm/card*-DSI-*; do
+    [ -f "$c/status" ] && echo "$c"
+  done
+}
+
+# xgm_internal_panel_off: forces every built-in panel that's connected off. Always returns 0.
+xgm_internal_panel_off() {
+  local c
+  for c in $(xgm_internal_panels); do
+    [ "$(cat "$c/status" 2>/dev/null)" = "connected" ] || continue
+    if { echo off > "$c/status"; } 2>/dev/null; then
+      echo "Built-in screen turned off while Game Mode runs on the XG Mobile ($(basename "$c"))."
+    else
+      echo "WARNING: couldn't turn off the built-in screen ($(basename "$c")); it may stay lit."
+    fi
+  done
+  return 0
+}
+
+# xgm_internal_panel_restore: hands every built-in panel that reads disconnected back to the
+# kernel's own detection, which finds it again. A panel that's already connected is left alone.
+# Always returns 0.
+xgm_internal_panel_restore() {
+  local c
+  for c in $(xgm_internal_panels); do
+    [ "$(cat "$c/status" 2>/dev/null)" = "disconnected" ] || continue
+    if { echo detect > "$c/status"; } 2>/dev/null; then
+      echo "Built-in screen turned back on ($(basename "$c"))."
+    else
+      echo "WARNING: couldn't turn the built-in screen back on ($(basename "$c")); a reboot does."
+    fi
+  done
+  return 0
+}
+
+# xgm_vk_unpin <user>: removes the pin, and reloads the user manager if it was there. The
+# built-in screen comes back (xgm_vk_pin_remove).
 xgm_vk_unpin() {
   XGM_VK_PIN_CHANGED=0
   xgm_vk_pin_remove
@@ -706,6 +756,8 @@ xgm_vk_pin_sync() {
     rc=1
   fi
   [ "$XGM_VK_PIN_CHANGED" -eq 1 ] && xgm_vk_pin_reload "$user"
+  # Pinned: the built-in screen goes dark. Not pinned: xgm_vk_pin_remove brought it back.
+  [ "$rc" -eq 0 ] && xgm_internal_panel_off
   return "$rc"
 }
 

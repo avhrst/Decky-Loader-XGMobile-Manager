@@ -3,7 +3,8 @@
 # AMD XG Mobile on SteamOS) and reloads the primary user's manager if it was there. Run by main.py
 # _uninstall when the plugin is removed; also safe to run by hand for a rollback:
 #   sudo ~/homebrew/plugins/xgmobile-manager/bin/remove-gaming-pin
-# Only that one file, and only if XG Mobile Manager wrote it. It never touches the NVIDIA drivers
+# Only that one file, and only if XG Mobile Manager wrote it; the built-in screen the pin turned
+# off comes back. It never touches the NVIDIA drivers
 # (that's uninstall.sh) or the eGPU environment. Takes an optional log dir; always exits 0 once the
 # helper is loaded.
 # shellcheck disable=SC2034  # the test convention; xgm-common.sh reads XGM_ROOT itself
@@ -20,6 +21,7 @@ remove_pin() {
     xgm_vk_unpin "$(xgm_primary_user)"
   else
     echo "No Gaming Mode GPU pin to remove ($pin)."
+    xgm_internal_panel_restore
   fi
 }
 

@@ -523,3 +523,158 @@ check_no_pin_at_boot() {
   assert_unpinned
   assert [ ! -e "$PIN.tmp.12345" ]
 }
+
+# ---------------------------------------------------------------- built-in screen
+# Pinned, gamescope never drives the built-in panel, and the kernel console kept it lit. The
+# connector's sysfs status is forced "off" while pinned and back to "detect" when the pin goes. In
+# the sandbox status is a plain file, so it holds what was last written.
+
+# internal_panel <status>: the Ally's built-in panel (on the iGPU, card0 here) and an external DP
+# output on the same GPU, which must never be touched.
+internal_panel() {
+  mkdir -p "$ROOT/sys/class/drm/card0-eDP-1" "$ROOT/sys/class/drm/card0-DP-2"
+  echo "$1" > "$ROOT/sys/class/drm/card0-eDP-1/status"
+  echo disconnected > "$ROOT/sys/class/drm/card0-DP-2/status"
+}
+
+panel_status() { cat "$ROOT/sys/class/drm/card0-eDP-1/status"; }
+
+assert_external_untouched() { assert_equal "$(cat "$ROOT/sys/class/drm/card0-DP-2/status")" disconnected; }
+
+@test "screen: enable steamos/amd turns the built-in screen off with the pin, before the session starts" {
+  internal_panel connected
+  egpu_appears amd
+  run_plugin_script egpu-enable amd
+  assert_success
+  assert_pinned 1002:73df
+  assert_equal "$(panel_status)" off
+  assert_external_untouched
+  [ "$(log_line_of "Gaming Mode GPU pin set")" -lt "$(log_line_of "Built-in screen turned off while Game Mode runs on the XG Mobile (card0-eDP-1).")" ]
+  [ "$(log_line_of "Built-in screen turned off")" -lt "$(log_line_of "Refreshing DRM session...")" ]
+}
+
+@test "screen: enable again with the screen already off: not written again" {
+  internal_panel disconnected
+  ally_xg_mobile_active
+  run_plugin_script egpu-enable amd
+  assert_success
+  assert_equal "$(panel_status)" disconnected
+  [[ "$LOG" != *"Built-in screen"* ]]
+}
+
+@test "screen: enable can't write the status: warning, still pinned, exit 0" {
+  internal_panel connected
+  chmod 444 "$ROOT/sys/class/drm/card0-eDP-1/status"
+  egpu_appears amd
+  run_plugin_script egpu-enable amd
+  assert_success
+  assert_pinned 1002:73df
+  [[ "$LOG" == *"WARNING: couldn't turn off the built-in screen (card0-eDP-1); it may stay lit."* ]]
+}
+
+@test "screen: enable with a malformed eGPU ID (no pin): the built-in screen stays on" {
+  internal_panel connected
+  egpu_ids 0xZZZZ
+  egpu_appears amd
+  run_plugin_script egpu-enable amd
+  assert_failure 8
+  assert_equal "$(panel_status)" connected
+}
+
+@test "screen: enable fails (eGPU never appears): a screen left off is turned back on" {
+  internal_panel disconnected
+  seed_pin 1002:73df
+  egpu_appears never
+  run_plugin_script egpu-enable amd
+  assert_failure 5
+  assert_equal "$(panel_status)" detect
+}
+
+check_screen_untouched_on_enable() {
+  internal_panel connected
+  check_no_pin_on_enable "$@"
+  assert_equal "$(panel_status)" connected
+}
+
+@test "screen: enable cachyos/amd leaves the built-in screen alone" { check_screen_untouched_on_enable cachyos amd; }
+@test "screen: enable steamos/nvidia leaves the built-in screen alone" { check_screen_untouched_on_enable steamos nvidia; }
+
+@test "screen: eject turns the built-in screen back on before the handheld UI starts" {
+  internal_panel connected
+  egpu_appears amd
+  run_plugin_script egpu-enable amd
+  assert_equal "$(panel_status)" off
+  echo disconnected > "$ROOT/sys/class/drm/card0-eDP-1/status"   # what the kernel reports once forced off
+  : > "$SHIM_LOG"
+
+  run_plugin_script egpu-eject amd
+  assert_success
+  assert_equal "$(panel_status)" detect
+  assert_external_untouched
+  [ "$(log_line_of "Built-in screen turned back on (card0-eDP-1).")" -lt "$(log_line_of "Starting sddm.service...")" ]
+}
+
+@test "screen: eject cancelled (eGPU still in use): the built-in screen stays off" {
+  internal_panel disconnected
+  egpu_present amd
+  record_egpu_pci
+  seed_pin 1002:73df
+  gpu_holders unkillable
+  run_plugin_script egpu-eject amd
+  assert_failure 7
+  assert_equal "$(panel_status)" disconnected
+}
+
+@test "screen: eject with the eGPU still on the bus: the built-in screen stays off" {
+  internal_panel disconnected
+  egpu_present amd
+  seed_pin 1002:73df
+  egpu_drops no
+  run_plugin_script egpu-eject amd
+  assert_success
+  assert_equal "$(panel_status)" disconnected
+}
+
+@test "screen: eject can't write the status: warning names the fix, eject still succeeds" {
+  internal_panel disconnected
+  chmod 444 "$ROOT/sys/class/drm/card0-eDP-1/status"
+  egpu_present amd
+  seed_pin 1002:73df
+  run_plugin_script egpu-eject amd
+  assert_success
+  assert_unpinned
+  [[ "$LOG" == *"WARNING: couldn't turn the built-in screen back on (card0-eDP-1); a reboot does."* ]]
+}
+
+@test "screen: boot with the XG Mobile active turns the built-in screen off" {
+  internal_panel connected
+  ally_xg_mobile_active
+  steam_not_running
+  no_user_session
+  run_sync
+  assert_success
+  assert_equal "$(panel_status)" off
+}
+
+@test "screen: boot without the XG Mobile leaves a connected built-in screen alone" {
+  internal_panel connected
+  seed_pin 1002:73df
+  run_sync
+  assert_success
+  assert_unpinned
+  assert_equal "$(panel_status)" connected
+}
+
+@test "screen: remove-gaming-pin turns the built-in screen back on, with or without a pin" {
+  internal_panel disconnected
+  seed_pin 1002:73df
+  run_script remove-gaming-pin "$LOG_DIR"
+  assert_success
+  assert_equal "$(panel_status)" detect
+
+  echo disconnected > "$ROOT/sys/class/drm/card0-eDP-1/status"
+  run_script remove-gaming-pin "$LOG_DIR"
+  assert_success
+  assert_equal "$(panel_status)" detect
+  [[ "$output" == *"Built-in screen turned back on (card0-eDP-1)."* ]]
+}
